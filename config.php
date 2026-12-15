@@ -1,16 +1,16 @@
 <?php
 // ====================== 配置 ======================
-define('BOT_TOKEN', '8360814294:AAGgFPa9gf6Fm0WKCNR7cJPBzKdxPxYsi5c');           
+define('BOT_TOKEN', '');           
 define('BOT_NAME', 'huaer00bot');         
 $DB = [
     'host'     => 'localhost',
     'dbname'   => 'ceshi',
-    'user'     => 'ceshi',     // 建议用这个用户
-    'pass'     => 'stDN6j584rmW8Tjd', // 你设置的数据库密码
+    'user'     => '',     // 建议用这个用户
+    'pass'     => '', // 你设置的数据库密码
 ];
 
-$ADMIN_USERNAME = 'root';
-$ADMIN_PASSWORD = 'admin123';     // ← 明文密码
+$ADMIN_USERNAME = '';
+$ADMIN_PASSWORD = '';     // ← 明文密码
 
 // PDO 连接
 try {
