@@ -1,5 +1,6 @@
 <?php
 require '../config.php';
+require_once __DIR__ . '/../lib/energy.php';
 
 // ==================== 从数据库读取转发接收人 ====================
 $owner_chat_id = 0;
@@ -16,7 +17,14 @@ try {
 define('OWNER_CHAT_ID', $owner_chat_id);
 
 $update = json_decode(file_get_contents('php://input'), true);
-if (!$update || !isset($update['message'])) exit;
+if (!$update) exit;
+
+if (isset($update['callback_query'])) {
+    energy_on_callback($pdo, $update['callback_query']);
+    exit;
+}
+
+if (!isset($update['message'])) exit;
 
 $message    = $update['message'];
 $chat_id    = $message['chat']['id'];
@@ -40,26 +48,38 @@ if ($from) {
 // ====================== TRC20 地址自动查询（优先处理） ======================
 if (isTrc20Address($text)) {
     $result = queryTrc20USDTDetail($text);
-    
+    $tip = "\n\n白名单用户可点下方按钮下发能量。";
+    if ($from) {
+        $viewer = energy_user($pdo, (string) $from['id']);
+        if ($viewer && (int) $viewer['enabled'] === 1) {
+            $tip = "\n\n剩余 <b>" . (int) $viewer['quota'] . "</b> 笔 · 已用 <b>" . (int) $viewer['used_count'] . "</b> 笔";
+        }
+    }
+
     sendTelegram('sendMessage', [
         'chat_id' => $chat_id,
-        'text' => $result,
+        'text' => $result . $tip,
         'parse_mode' => 'HTML',
-        'reply_to_message_id' => $message_id
+        'reply_to_message_id' => $message_id,
+        'reply_markup' => json_encode([
+            'inline_keyboard' => [
+                [['text' => '为该地址下发能量', 'callback_data' => 'i:' . $text]],
+            ],
+        ], JSON_UNESCAPED_UNICODE),
     ]);
-    exit; // 查询后直接退出
+    exit;
 }
 
 // ====================== 仅作者可使用的双向回复 ======================
 if ($chat_id == OWNER_CHAT_ID && isset($message['reply_to_message'])) {
     $reply_to = $message['reply_to_message'];
     $original_text = $reply_to['text'] ?? '';
-    
+
     if (preg_match('/🆔 <b>ID：<\/b> <code>(\d+)<\/code>/', $original_text, $matches)) {
         $target_user_id = (int)$matches[1];
-        
+
         if ($target_user_id > 0 && $target_user_id != OWNER_CHAT_ID && !empty($text)) {
-            
+
             $send_data = ['chat_id' => $target_user_id, 'parse_mode' => 'HTML'];
 
             if (isset($message['photo'])) {
@@ -82,7 +102,6 @@ if ($chat_id == OWNER_CHAT_ID && isset($message['reply_to_message'])) {
             ]);
         }
     }
-    // 主人自己发消息不需要再转发和菜单
     exit;
 }
 
@@ -130,12 +149,12 @@ if (!$handled) {
 
 // ====================== 【放在最后】转发用户消息给作者 ======================
 if ($from && $chat_id != OWNER_CHAT_ID) {
-    $user_info = "👤 <b>用户：</b> {$from['first_name']} " . 
+    $user_info = "👤 <b>用户：</b> {$from['first_name']} " .
                  (!empty($from['last_name']) ? $from['last_name'] : '') . "\n";
     $user_info .= "🆔 <b>ID：</b> <code>{$from['id']}</code>\n";
     $user_info .= "🔗 <b>用户名：</b> @" . ($from['username'] ?? '无') . "\n\n";
-    
-    $forward_text = $user_info . "💬 <b>消息内容：</b>\n" . 
+
+    $forward_text = $user_info . "💬 <b>消息内容：</b>\n" .
                    ($text ?: '[非文本消息或媒体]');
 
     sendTelegram('sendMessage', [
@@ -144,10 +163,9 @@ if ($from && $chat_id != OWNER_CHAT_ID) {
         'parse_mode' => 'HTML'
     ]);
 
-    // 有媒体再额外转发原消息
-    if (isset($message['photo']) || isset($message['document']) || isset($message['voice']) || 
+    if (isset($message['photo']) || isset($message['document']) || isset($message['voice']) ||
         isset($message['video']) || isset($message['sticker']) || isset($message['audio'])) {
-        
+
         sendTelegram('forwardMessage', [
             'chat_id' => OWNER_CHAT_ID,
             'from_chat_id' => $chat_id,
@@ -156,7 +174,6 @@ if ($from && $chat_id != OWNER_CHAT_ID) {
     }
 }
 
-// ====================== 辅助函数 ======================
 function sendTelegram($method, $data) {
     $url = "https://api.telegram.org/bot" . BOT_TOKEN . "/" . $method;
     $ch = curl_init($url);
@@ -164,7 +181,7 @@ function sendTelegram($method, $data) {
         CURLOPT_POST           => true,
         CURLOPT_POSTFIELDS     => $data,
         CURLOPT_RETURNTRANSFER => true,
-        CURLOPT_TIMEOUT        => 6,      // 超时缩短
+        CURLOPT_TIMEOUT        => 6,
         CURLOPT_CONNECTTIMEOUT => 3,
         CURLOPT_SSL_VERIFYPEER => false,
         CURLOPT_NOSIGNAL       => 1
@@ -198,7 +215,6 @@ function sendKeyboard($chat_id) {
     ]);
 }
 
-// ====================== TRC20 相关函数（保持原样） ======================
 function isTrc20Address($addr) {
     $addr = trim($addr);
     return (strlen($addr) === 34 && preg_match('/^T[1-9A-HJ-NP-Za-km-z]{33}$/', $addr));
@@ -206,110 +222,162 @@ function isTrc20Address($addr) {
 
 function queryTrc20USDTDetail($address) {
     $address = trim($address);
-    
-    $trxBalance = 0;
-    $usdt = 0;
-
-    // 1. 查询 TRX 余额
-    $accountData = curlPost('https://api.trongrid.io/wallet/getaccount', json_encode([
-        'address' => $address,
-        'visible' => true
-    ]));
-    
-    if (isset($accountData['balance'])) {
-        $trxBalance = $accountData['balance'] / 1000000;
+    $cacheFile = sys_get_temp_dir() . '/nl_tron_' . md5($address) . '.json';
+    if (is_file($cacheFile) && (time() - filemtime($cacheFile)) < 30) {
+        $cached = json_decode((string) file_get_contents($cacheFile), true);
+        if (is_array($cached) && !empty($cached['full']) && !empty($cached['text'])) {
+            return $cached['text'];
+        }
     }
 
-    // 2. 查询 USDT 余额
-    $usdt = getUsdtBalance($address);
+    $account = tronHttp('https://api.trongrid.io/v1/accounts/' . rawurlencode($address));
+    if (!is_array($account) || empty($account['success']) || isset($account['Error'])) {
+        $account = tronHttp('https://api.trongrid.io/wallet/getaccount', json_encode([
+            'address' => $address,
+            'visible' => true,
+        ]), true);
+    }
 
-    // 3. 查询带宽和能量
-    $resource = curlPost('https://api.trongrid.io/wallet/getaccountresource', json_encode([
-        'address' => $address,
-        'visible' => true
-    ]));
+    $trx = null;
+    $usdt = null;
+    $inactive = false;
+    if (isset($account['data']) && is_array($account['data'])) {
+        $row = $account['data'][0] ?? null;
+        if (!is_array($row)) {
+            $inactive = true;
+        } else {
+            $trx = ((float) ($row['balance'] ?? 0)) / 1000000;
+            $usdt = 0.0;
+            foreach (($row['trc20'] ?? []) as $item) {
+                if (!is_array($item)) continue;
+                foreach ($item as $contract => $amount) {
+                    if ($contract === 'TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t') {
+                        $usdt = ((float) $amount) / 1000000;
+                    }
+                }
+            }
+        }
+    } elseif (is_array($account) && isset($account['balance'])) {
+        $trx = ((float) $account['balance']) / 1000000;
+    } elseif (!is_array($account) || isset($account['Error'])) {
+        return "地址：<code>{$address}</code>\n\n链上节点限流，这次没有查到。请过几秒再发一次，不要把 0 当成真实余额。";
+    } else {
+        $inactive = true;
+    }
 
-    $freeNetLimit = $resource['freeNetLimit'] ?? 0;
-    $freeNetUsed  = $resource['freeNetUsed'] ?? 0;
-    $netLimit     = $resource['NetLimit'] ?? 0;
-    $netUsed      = $resource['NetUsed'] ?? 0;
-    $totalBandwidth = $freeNetLimit + $netLimit;
-    $usedBandwidth  = $freeNetUsed + $netUsed;
-    $remainingBandwidth = max(0, $totalBandwidth - $usedBandwidth);
+    if ($inactive) {
+        $msg = "<b>🔍 TRC-20 地址查询</b>\n\n地址：<code>{$address}</code>\n\n⚠️ 地址未激活，链上没有 TRX / USDT。";
+        file_put_contents($cacheFile, json_encode(['full' => true, 'text' => $msg], JSON_UNESCAPED_UNICODE));
+        return $msg;
+    }
 
-    $energyLimit = $resource['EnergyLimit'] ?? 0;
-    $energyUsed  = $resource['EnergyUsed'] ?? 0;
-    $remainingEnergy = max(0, $energyLimit - $energyUsed);
-
+    $resource = tronResource($address);
     $msg = "<b>🔍 TRC-20 地址查询</b>\n\n";
     $msg .= "地址：<code>{$address}</code>\n\n";
-    $msg .= "💰 <b>TRX 余额：</b> " . number_format($trxBalance, 6) . " TRX\n";
-    $msg .= "💵 <b>USDT 余额：</b> " . number_format($usdt, 6) . " USDT\n\n";
-    $msg .= "📡 带宽：<b>" . number_format($remainingBandwidth) . "</b> / " . number_format($totalBandwidth) . "\n";
-    $msg .= "⚡ 能量：<b>" . number_format($remainingEnergy) . "</b> / " . number_format($energyLimit) . "\n";
-
-    if ($trxBalance == 0 && $usdt == 0) {
-        $msg .= "\n⚠️ 余额均为 0，或地址无效/未激活";
+    $msg .= "💰 <b>TRX 余额：</b> " . ($trx === null ? '未查到' : number_format($trx, 6) . " TRX") . "\n";
+    $msg .= "💵 <b>USDT 余额：</b> " . ($usdt === null ? '未查到' : number_format($usdt, 6) . " USDT") . "\n\n";
+    $full = false;
+    if (is_array($resource)) {
+        $freeNetLimit = (int) ($resource['freeNetLimit'] ?? 0);
+        $freeNetUsed  = (int) ($resource['freeNetUsed'] ?? 0);
+        $netLimit     = (int) ($resource['NetLimit'] ?? 0);
+        $netUsed      = (int) ($resource['NetUsed'] ?? 0);
+        $totalBandwidth = $freeNetLimit + $netLimit;
+        $remainingBandwidth = max(0, $totalBandwidth - $freeNetUsed - $netUsed);
+        $energyLimit = (int) ($resource['EnergyLimit'] ?? 0);
+        $energyUsed  = (int) ($resource['EnergyUsed'] ?? 0);
+        $remainingEnergy = max(0, $energyLimit - $energyUsed);
+        $msg .= "📡 带宽：<b>" . number_format($remainingBandwidth) . "</b> / " . number_format($totalBandwidth) . "\n";
+        $msg .= "⚡ 能量：<b>" . number_format($remainingEnergy) . "</b> / " . number_format($energyLimit) . "\n";
+        $full = true;
+    } else {
+        $msg .= "📡 带宽 / ⚡ 能量：节点限流，这次没查到。上面的余额是准的。\n";
     }
 
+    if ($full) {
+        file_put_contents($cacheFile, json_encode(['full' => true, 'text' => $msg], JSON_UNESCAPED_UNICODE));
+    }
     return $msg;
 }
 
-function getUsdtBalance($address) {
-    $hex = base58check_to_hex($address);
-    if (!$hex || strlen($hex) < 40) return 0;
-    
-    $addrHex = substr($hex, 2);
-    $parameter = str_pad($addrHex, 64, '0', STR_PAD_LEFT);
-
-    $postData = [
-        'owner_address'     => 'T9yD14Nj9j7xAB4dbGeiX9h8unkKHxuWwb',
-        'contract_address'  => 'TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t',
-        'function_selector' => 'balanceOf(address)',
-        'parameter'         => $parameter,
-        'visible'           => true
+function tronResource($address) {
+    $body = json_encode(['address' => $address, 'visible' => true]);
+    $nodes = [
+        'https://api.trongrid.io/wallet/getaccountresource',
+        'https://api.tronstack.io/wallet/getaccountresource',
+        'https://tron-mainnet.token.im/wallet/getaccountresource',
     ];
-
-    $result = curlPost('https://api.trongrid.io/wallet/triggerconstantcontract', json_encode($postData));
-
-    if (isset($result['constant_result'][0])) {
-        $hexBalance = $result['constant_result'][0];
-        return hexdec($hexBalance) / 1000000;
+    $best = null;
+    foreach ($nodes as $url) {
+        $resource = tronHttp($url, $body, true);
+        if (!is_array($resource) || isset($resource['Error']) || isset($resource['error'])) {
+            continue;
+        }
+        if (!isset($resource['freeNetLimit']) && !isset($resource['EnergyLimit']) && !isset($resource['NetLimit'])) {
+            continue;
+        }
+        if (isset($resource['EnergyLimit']) && (int) $resource['EnergyLimit'] > 0) {
+            return $resource;
+        }
+        if ($best === null) {
+            $best = $resource;
+        }
     }
-    return 0;
+
+    $acct = null;
+    foreach (['https://api.trongrid.io/wallet/getaccount', 'https://api.tronstack.io/wallet/getaccount'] as $url) {
+        $try = tronHttp($url, $body, true);
+        if (is_array($try) && isset($try['account_resource']) && is_array($try['account_resource'])) {
+            $acct = $try;
+            break;
+        }
+    }
+    if ($acct === null) {
+        return $best;
+    }
+
+    $ar = $acct['account_resource'];
+    $delegatedSun = (int) ($ar['acquired_delegated_frozenV2_balance_for_energy'] ?? 0)
+        + (int) ($ar['acquired_delegated_frozen_balance_for_energy'] ?? 0);
+    if ($delegatedSun <= 0) {
+        return $best;
+    }
+
+    if (!is_array($best)) {
+        $best = [];
+    }
+    $ratio = 0.0;
+    if (!empty($best['TotalEnergyWeight'])) {
+        $ratio = ((float) $best['TotalEnergyLimit']) / ((float) $best['TotalEnergyWeight']);
+    }
+    if ($ratio <= 0) {
+        $ratio = 9.74;
+    }
+    $limit = (int) round(($delegatedSun / 1000000) * $ratio);
+    $used = (int) ($ar['energy_usage'] ?? ($best['EnergyUsed'] ?? 0));
+    if ($limit > (int) ($best['EnergyLimit'] ?? 0)) {
+        $best['EnergyLimit'] = $limit;
+        $best['EnergyUsed'] = $used;
+    }
+    return $best;
 }
 
-function base58check_to_hex($address) {
-    $alphabet = '123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz';
-    $base = strlen($alphabet);
-    
-    $num = gmp_init(0);
-    for ($i = 0; $i < strlen($address); $i++) {
-        $pos = strpos($alphabet, $address[$i]);
-        if ($pos === false) return false;
-        $num = gmp_add(gmp_mul($num, $base), $pos);
-    }
-    
-    $hex = gmp_strval($num, 16);
-    if (strlen($hex) % 2 !== 0) $hex = '0' . $hex;
-    
-    $hex = substr($hex, 0, -8);
-    return $hex;
-}
-
-function curlPost($url, $postData) {
+function tronHttp($url, $postData = null, $post = false) {
     $ch = curl_init($url);
-    curl_setopt($ch, CURLOPT_POST, true);
-    curl_setopt($ch, CURLOPT_POSTFIELDS, $postData);
-    curl_setopt($ch, CURLOPT_HTTPHEADER, [
-        'Content-Type: application/json',
-        'User-Agent: Mozilla/5.0'
-    ]);
-    curl_setopt($ch, CURLOPT_RETURNTRANSFER, true);
-    curl_setopt($ch, CURLOPT_TIMEOUT, 8);          // 比原来短一点
-    curl_setopt($ch, CURLOPT_CONNECTTIMEOUT, 4);
+    $opts = [
+        CURLOPT_RETURNTRANSFER => true,
+        CURLOPT_TIMEOUT => 8,
+        CURLOPT_CONNECTTIMEOUT => 4,
+        CURLOPT_HTTPHEADER => ['Accept: application/json', 'Content-Type: application/json'],
+    ];
+    if ($post || $postData !== null) {
+        $opts[CURLOPT_POST] = true;
+        $opts[CURLOPT_POSTFIELDS] = $postData ?? '';
+    }
+    curl_setopt_array($ch, $opts);
     $result = curl_exec($ch);
     curl_close($ch);
-    return json_decode($result, true) ?: [];
+    $json = json_decode((string) $result, true);
+    return is_array($json) ? $json : ['Error' => 'empty'];
 }
 ?>
