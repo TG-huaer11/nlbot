@@ -242,9 +242,9 @@ function energy_place(PDO $pdo, string $telegramId, string $address, int $pens):
     }
 }
 
-function energy_tg(string $method, array $data): void
+function energy_tg(string $method, array $data): bool
 {
-    if (!defined('BOT_TOKEN') || BOT_TOKEN === '') return;
+    if (!defined('BOT_TOKEN') || BOT_TOKEN === '') return false;
     $ch = curl_init('https://api.telegram.org/bot' . BOT_TOKEN . '/' . $method);
     curl_setopt_array($ch, [
         CURLOPT_POST => true,
@@ -253,8 +253,10 @@ function energy_tg(string $method, array $data): void
         CURLOPT_TIMEOUT => 8,
         CURLOPT_CONNECTTIMEOUT => 4,
     ]);
-    curl_exec($ch);
+    $raw = curl_exec($ch);
     curl_close($ch);
+    $json = json_decode((string) $raw, true);
+    return is_array($json) && !empty($json['ok']);
 }
 
 function energy_on_callback(PDO $pdo, array $cq): void
