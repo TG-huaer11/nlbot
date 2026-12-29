@@ -69,7 +69,7 @@ $users = $pdo->query("SELECT id, username, first_name, last_name FROM users WHER
     <div class="bg-white rounded-3xl shadow-xl p-10">
         <div class="mb-8">
             <h1 class="text-3xl font-bold">群发消息</h1>
-            <p class="text-gray-500">支持文字 + 图片 + Inline 按钮 · 可指定成员（后台队列发送，不会卡死）</p>
+            <p class="text-gray-500">支持文字 + 图片 + Inline 按钮。提交后请留在进度页，页面开着才会继续发送。</p>
         </div>
 
         <?php if (!empty($error)): ?>
